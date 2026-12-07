@@ -45,6 +45,7 @@
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/gpu/vulkan/vulkan_graphics_system.h"
 #include "xenia/hid/input_driver.h"
+#include "xenia/ui/file_picker.h"
 #include "xenia/ui/menu_item.h"
 #include "xenia/ui/presenter.h"
 #include "xenia/ui/surface_android.h"
@@ -52,6 +53,9 @@
 #include "xenia/ui/windowed_app_context.h"
 
 #include "libretro.h"
+
+// (defined by Xenia's app, which this core leaves out)
+DEFINE_path(storage_root, "", "Root path for persistent internal data storage.", "Storage");
 
 #define ALOG(...) __android_log_print(ANDROID_LOG_INFO, "ArmPlayXenia", __VA_ARGS__)
 
@@ -186,6 +190,13 @@ std::unique_ptr<Window> Window::Create(WindowedAppContext &app_context, const st
                                        uint32_t desired_logical_width, uint32_t desired_logical_height) {
   return std::make_unique<ArmPlayWindow>(app_context, title, desired_logical_width, desired_logical_height);
 }
+
+// No file picker in a game screen: anything asking for one gets "cancelled"
+class ArmPlayFilePicker final : public FilePicker {
+ public:
+  bool Show(Window *) override { return false; }
+};
+std::unique_ptr<FilePicker> FilePicker::Create() { return std::make_unique<ArmPlayFilePicker>(); }
 
 class ArmPlayMenuItem final : public MenuItem {
  public:
@@ -536,6 +547,7 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
     // Xenia's own setup, without Java (logging, threads, memory)
     xe::InitializeAndroidAppFromMainThread(AndroidApiLevel(), nullptr, nullptr, nullptr);
     const std::filesystem::path storage = xenia_dir;
+    cvars::storage_root = storage;
     config::SetupConfig(storage);
 
     emulator = std::make_unique<xe::Emulator>("", storage, storage / "content", storage / "cache_host");
