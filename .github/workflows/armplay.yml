@@ -1,0 +1,95 @@
+name: Build Xenia core for ArmPlay
+
+# Builds the Xbox 360 emulator Xenia Canary (through Xeo, an Android port of it) as a libretro core for ArmPlay, with ArmPlay's
+# changes from armplay/, and publishes it as the release "armplay-latest". On every push to main, or by hand.
+on:
+  push:
+    branches: [ main ]
+    paths-ignore: [ 'README.md' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: 26.1.10909125
+  XEO_REPO: https://github.com/libaerto/xeo
+  XEO_COMMIT: e583bbcde2ceb161701cdf1bdda70f99d4243832
+  XENIA_COMMIT: 8f55b4abf70d5041e2e9da65f8b2adcce002b115
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: armplay-xenia
+
+      - name: Clone Xeo and Xenia Canary
+        run: |
+          git init -q xeo && cd xeo && git remote add origin "$XEO_REPO"
+          git fetch -q --depth 1 origin "$XEO_COMMIT" && git checkout -q FETCH_HEAD
+          rm -rf xenia-upstream && git init -q xenia-upstream
+          git -C xenia-upstream remote add origin https://github.com/xenia-canary/xenia-canary.git
+          git -C xenia-upstream fetch -q --depth 1 origin "$XENIA_COMMIT" && git -C xenia-upstream checkout -q FETCH_HEAD
+          echo "xeo $XEO_COMMIT xenia $XENIA_COMMIT" | tee ../xenia-commit.txt
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache glslang-tools spirv-tools
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" > /dev/null
+          echo "NDK=$ANDROID_HOME/ndk/${NDK_VERSION}" >> $GITHUB_ENV
+
+      - name: Prepare the source (Xeo's setup, shaders, ArmPlay's changes)
+        run: |
+          cd xeo
+          bash setup.sh
+          export VULKAN_SDK=/usr
+          python3 xenia-upstream/xenia-build.py buildshaders --target spirv
+          if [ -f ../armplay-xenia/armplay/apply_patch.py ]; then python3 ../armplay-xenia/armplay/apply_patch.py ../armplay-xenia; fi
+          (cd xenia-upstream && git diff) > ../armplay-changes.diff || true
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: xenia-android-${{ github.run_id }}
+          restore-keys: xenia-android-
+
+      - name: Configure
+        run: |
+          cmake -S xeo/app/src/main/cpp -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static -DANDROID_ARM_NEON=TRUE \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_FLAGS="-std=c++20 -frtti -fexceptions" -DXENIA_BUILD_ANDROID=ON -DARMPLAY_LIBRETRO=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+
+      - name: Build
+        run: |
+          target=xeo; grep -q "xenia_libretro" build/build.ninja && target=xenia_libretro
+          echo "building $target"
+          cmake --build build --target $target -j$(nproc) 2>&1 | tail -300
+          find build -name "lib$target*.so" | head
+
+      - name: Package
+        run: |
+          so=$(find build -name "libxenia_libretro_android.so" | head -1)
+          if [ -z "$so" ]; then echo "no libretro core yet (stock build only)"; exit 0; fi
+          mkdir out
+          $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded -o out/xenia_libretro_android.so "$so"
+          $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D --defined-only out/xenia_libretro_android.so | grep " retro_run$"
+          cd out && zip -9 ../xenia_libretro_android.so.zip *.so && cd ..
+          mkdir src-changes && cp armplay-changes.diff xenia-commit.txt src-changes/ && cp -r armplay-xenia/armplay src-changes/
+          (cd src-changes && zip -qr ../source-changes.zip .)
+          echo "PUBLISH=1" >> $GITHUB_ENV
+
+      - name: Publish release armplay-latest
+        if: env.PUBLISH == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd armplay-xenia
+          notes="Xenia Canary ($(cat ../xenia-commit.txt)) through Xeo, built as a libretro core for ArmPlay (Android arm64). BSD 3-Clause; source-changes.zip has ArmPlay's changes."
+          gh release delete armplay-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create armplay-latest ../xenia_libretro_android.so.zip ../source-changes.zip --title "ArmPlay Xenia core" --notes "$notes"
