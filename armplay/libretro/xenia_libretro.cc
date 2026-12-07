@@ -536,7 +536,7 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
     // Xenia's own setup, without Java (logging, threads, memory)
     xe::InitializeAndroidAppFromMainThread(AndroidApiLevel(), nullptr, nullptr, nullptr);
     const std::filesystem::path storage = xenia_dir;
-    xe::config::SetupConfig(storage);
+    config::SetupConfig(storage);
 
     emulator = std::make_unique<xe::Emulator>("", storage, storage / "content", storage / "cache_host");
 
@@ -562,7 +562,7 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
 
     // The emulator thread: setup, then the game
     emu_thread = std::thread([] {
-        X_STATUS result = emulator->Setup(
+        xe::X_STATUS result = emulator->Setup(
             window.get(), nullptr, true,
             [](xe::cpu::Processor *processor) -> std::unique_ptr<xe::apu::AudioSystem> {
                 return std::make_unique<xe::apu::ArmPlayAudioSystem>(processor);
@@ -596,7 +596,7 @@ RETRO_API bool retro_load_game_special(unsigned, const retro_game_info *, size_t
 
 RETRO_API void retro_unload_game() {
     WriteStatus("closing");
-    xe::config::SaveConfig();
+    config::SaveConfig();
     // Like Xenia's own app: it doesn't shut down cleanly yet, so the game's process ends here
     _exit(0);
 }
