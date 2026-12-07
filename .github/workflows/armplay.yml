@@ -69,7 +69,11 @@ jobs:
         run: |
           target=xeo; grep -q "xenia_libretro" build/build.ninja && target=xenia_libretro
           echo "building $target"
-          cmake --build build --target $target -j$(nproc) 2>&1 | tail -300
+          if ! cmake --build build --target $target -j$(nproc) > build.log 2>&1; then
+            grep -E "error|FAILED|undefined symbol|referenced by" build.log | grep -v "warning:" | head -150
+            exit 1
+          fi
+          grep -c "warning:" build.log || true
           find build -name "lib$target*.so" | head
 
       - name: Package
