@@ -27,6 +27,7 @@
 #include <media/NdkImageReader.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
+#include <dlfcn.h>
 
 #define EGL_EGLEXT_PROTOTYPES
 #include <EGL/egl.h>
@@ -98,6 +99,23 @@ xe::threading::Semaphore *sound_semaphore = nullptr;
 std::deque<size_t> frame_left;      // samples of each queued Xenia frame not yet played; given back once played
 
 uint64_t images_taken = 0, frames_drawn = 0, run_calls = 0, paints = 0;
+
+// Xenia's log (it only goes to Logcat on Android): also into <Xenia>/log.txt, so ArmPlay can show why something failed
+std::mutex log_mutex;
+FILE *log_file = nullptr;
+std::string LogTail(size_t lines) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    if (log_file) std::fflush(log_file);
+    FILE *f = std::fopen((std::filesystem::path(xenia_dir) / "log.txt").c_str(), "r");
+    if (!f) return {};
+    std::deque<std::string> last;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), f)) { last.emplace_back(buf); if (last.size() > lines) last.pop_front(); }
+    std::fclose(f);
+    std::string out;
+    for (auto &l : last) out += "  " + l;
+    return out;
+}
 
 void WriteStatus(const char *note = nullptr) {
     if (status_path.empty()) return;
@@ -477,6 +495,20 @@ int32_t AndroidApiLevel() {
 
 extern "C" {
 
+extern "C" __attribute__((visibility("default"))) int __android_log_write(int prio, const char *tag, const char *text) {
+    using Real = int (*)(int, const char *, const char *);
+    static Real real = reinterpret_cast<Real>(dlsym(RTLD_NEXT, "__android_log_write"));
+    if (text) {
+        std::lock_guard<std::mutex> lock(log_mutex);
+        if (log_file) {
+            std::fputs(text, log_file);
+            size_t n = std::strlen(text);
+            if (!n || text[n - 1] != '\n') std::fputc('\n', log_file);
+        }
+    }
+    return real ? real(prio, tag, text) : 0;
+}
+
 RETRO_API unsigned retro_api_version() { return RETRO_API_VERSION; }
 
 RETRO_API void retro_set_environment(retro_environment_t cb) {
@@ -521,6 +553,8 @@ RETRO_API void retro_init() {
     std::error_code ec;
     std::filesystem::create_directories(xenia_dir, ec);
     status_path = (std::filesystem::path(xenia_dir) / "armplay.txt").string();
+    std::lock_guard<std::mutex> lock(log_mutex);
+    if (!log_file) log_file = std::fopen((std::filesystem::path(xenia_dir) / "log.txt").c_str(), "w");
 }
 
 RETRO_API void retro_deinit() {}
@@ -586,14 +620,18 @@ RETRO_API bool retro_load_game(const retro_game_info *game) {
                 return drivers;
             });
         if (XFAILED(result)) {
-            WriteStatus(("Xenia setup failed: " + std::to_string(result)).c_str());
+            char hex[16]; std::snprintf(hex, sizeof(hex), "%08X", unsigned(result));
+            WriteStatus(("Xenia setup failed: " + std::string(hex) + "\nXenia's log, last lines:\n" + LogTail(25)).c_str());
             return;
         }
         app_context->CallInUIThreadSynchronous([] {
             if (auto *presenter = emulator->graphics_system()->presenter()) window->SetPresenter(presenter);
         });
         result = emulator->LaunchPath(game_path);
-        WriteStatus(XFAILED(result) ? ("launch failed: " + std::to_string(result)).c_str() : "launched");
+        if (XFAILED(result)) {
+            char hex[16]; std::snprintf(hex, sizeof(hex), "%08X", unsigned(result));
+            WriteStatus(("launch failed: " + std::string(hex) + "\nXenia's log, last lines:\n" + LogTail(25)).c_str());
+        } else WriteStatus("launched");
         emulator->WaitUntilExit();
     });
 
